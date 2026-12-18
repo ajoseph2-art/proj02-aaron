@@ -15,6 +15,8 @@ _Who has the problem, what decision or need it involves, why it matters, and wha
 
 _A clear association between a response and at least one predictor variable._
 
+In Chicago, San Francisco and Los Angeles County, are restaurants who have received more health inspection visits more likely to have poor inspection ratings in the future?
+
 ## 3. Data acquisition
 
 _In 1-2 sentences, describe the data you intend to collect and how you will get it._
