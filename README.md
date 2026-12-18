@@ -8,14 +8,12 @@ See the [Project 02 instructions](https://data385.github.io/project/proj02_whole
 
 _Who has the problem, what decision or need it involves, why it matters, and what you expect to find._
 * Who: Restaurant owners
-* Knowing when most health inspection failures occur and the cause of the failure, could allow restaurant owners to be better prepared for these factors.
-* We expect health inspection failures to be more common during the end of year, because restaurant are overwhelmed by customers during the holidays. 
+* City Health Departments: Knowing if a restaurant with many past failures is likely to not comply again would be important for establishing health inspection policies.
+* Restaurants and customers: Knowing the implications of having many adverse health inspections in a restaurants history may help inform customer decisions and force restaurants to have higher health standards.
 
 ## 2. Research question
 
 _A clear association between a response and at least one predictor variable._
-
-* What time of year are most restaurants under health inspection most likely to fail?
 
 ## 3. Data acquisition
 
@@ -128,5 +126,5 @@ _How you plan to present your results (website, poster, or short slide presentat
 
 _Whether and how you will use AI tools: the specific tool, its use, and your data protection methods. If you won't use any, say so._
 
-* I will use AI tools such as Chat GPT to help troubleshoot error messages and come up with solutions for me to implement. 
+* I will use AI tools such as Chat GPT to help troubleshoot error messages and for debugging r code.
 * I will use publicly available government data so no private data will be shared with AI. 

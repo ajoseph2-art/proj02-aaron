@@ -1,0 +1,180 @@
+---
+title: "Inspection Frequency and Restaurant Health Compliance"
+subtitle: "Chicago, San Francisco and Los Angeles County, 2024–2025"
+author: Aaron Joseph
+format:
+  pdf:
+    echo: false
+  html:
+    echo: true
+execute:
+  warning: false
+  message: false
+---
+
+# Introduction
+
+Health inspections are a regular part in ensuring that restaurants are serving safe and healthy food. Many of these inspections happen randomly throughout the year without the owners prior notice. When a restaurant is receiving frequent health inspections, is it because health departments believe the restaurant is below standard or is it normal random inspection? This question is helpful for restaurants to help them pass future health inspections; city health departments to identify is restaurants have a pattern of noncomplience, and customers who want to be ensured thy are eat sanitary food. 
+
+This study asks: **In Chicago, San Francisco and Los Angeles County, are more previously recorded restaurant inspections associated with higher odds of an adverse outcome at a subsequent inspection?** 
+
+Hypothesis: Restaurants with frequent health inspection visits are more likely to have an adverse grade, because customer complaints cause more visits.
+
+# Data and preparation
+
+The sources are official inspection records for 2024–2025. Chicago uses license identifiers, San Francisco uses permit numbers, and Los Angeles County uses facility identifiers. The data management document describes the filters, outcome mappings and exclusions. Chicago and San Francisco classify recognized failures and closures as adverse, and passes and conditional passes as nonadverse. Los Angeles classifies valid numerical scores of 69 or lower as adverse and scores above 69 as nonadverse. These definitions differ and are modeled separately. Multiple eligible records on one establishment day are combined using the worst binary outcome. The first observed visit provides history but is excluded from the regression sample.
+
+```{r}
+library(tidyverse)
+library(broom)
+library(tidymodels)
+library(knitr)
+visits <- read_rds('data/inspection_visits.rds')
+history <- read_rds('data/inspection_history.rds')
+```
+
+# Descriptive analysis
+
+```{r}
+summary_table <- history |> group_by(location) |>
+  summarise(establishments = n_distinct(establishment),
+            visits = n(), adverse_rate = mean(adverse),
+            median_prior = median(previous_inspections),
+            median_days = median(days_since_inspection), .groups = 'drop')
+summary_table |> mutate(adverse_rate = round(100 * adverse_rate, 1)) |>
+  kable(caption = 'Subsequent visits: adverse rate (%) and median history measures')
+```
+
+The sample is restricted to establishments with at least two eligible observed visit days. It therefore describes restaurants with repeat inspections in their history, not all restaurants. This will exclude brand new restaurants with not prior history. The median prior count and median interval summarize different aspects of inspection history. The median prior count measures how many inspections a restaurant has previously received, while the median interval measures how much time has passed since its previous inspection.
+
+```{r}
+#| fig-cap: "Observed visits per establishment by jurisdiction"
+visits |> count(location, establishment) |>
+  ggplot(aes(n)) + geom_histogram(binwidth = 1) +
+  facet_wrap(~location, scales = 'free_y') +
+  labs(x = 'Observed visit days', y = 'Establishments') + theme_minimal()
+```
+
+```{r}
+#| fig-cap: "Days since previous eligible inspection"
+history |> ggplot(aes(days_since_inspection)) +
+  geom_histogram(binwidth = 30) + facet_wrap(~location, scales = 'free_y') +
+  labs(x = 'Days since previous visit', y = 'Subsequent visits') + theme_minimal()
+```
+
+# Bivariate analysis
+
+```{r}
+#| fig-cap: "Adverse outcome rates by number of prior visits"
+by_count <- history |> mutate(prior_group = if_else(previous_inspections >= 4, '4+', as.character(previous_inspections))) |>
+  group_by(location, prior_group) |>
+  summarise(n = n(), rate = mean(adverse), .groups = 'drop')
+by_count |> ggplot(aes(prior_group, rate)) + geom_col() + facet_wrap(~location) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(x = 'Prior observed visits', y = 'Local adverse outcome rate') + theme_minimal()
+by_count |> mutate(rate = round(100 * rate, 1)) |> kable(caption = 'Group sizes and adverse rates (%)')
+```
+
+Grouping counts above three is for display only; regression uses the original count. Rates divide adverse visits by eligible visits within each group. Small groups may yield unstable rates.
+
+```{r}
+#| fig-cap: "Current adverse outcome rate by previous outcome"
+history |> group_by(location, previous_outcome) |>
+  summarise(rate = mean(adverse), .groups = 'drop') |>
+  ggplot(aes(factor(previous_outcome, levels = c(0,1), labels = c('Nonadverse','Adverse')), rate)) +
+  geom_col() + facet_wrap(~location) + scale_y_continuous(labels = scales::label_percent()) +
+  labs(x = 'Previous outcome', y = 'Current adverse rate') + theme_minimal()
+```
+
+Prior adverse outcomes may trigger follow up visits. Comparing current outcomes by prior outcome helps explain why inspection counts may be associated with underlying compliance problems.
+
+# Logistic regression and model evaluation
+
+The response is binary. The simple model uses prior inspection count. The multiple model adds the previous outcome, days since the previous visit (in 30-day units), year and month. The count coefficient estimates the change in odds per additional observed prior visit, conditional on the other predictors. An odds ratio above one is consistent with the hypothesis; an interval including one indicates uncertainty. The adjusted model is not a causal estimate. January and 2024 are the intended reference categories. Training and testing use an 80/20 stratified visit level split. Repeated establishments may occur in both sets, so performance is not evidence of generalization to new establishments or future years.
+
+```{r}
+#| results: asis
+set.seed(385)
+results <- tibble()
+for (site in c('Chicago','San Francisco','Los Angeles County')) {
+  cat('\n\n## ', site, '\n\n', sep = '')
+  d <- history |> filter(location == site) |>
+    mutate(interval30 = days_since_inspection / 30,
+           truth = factor(if_else(adverse == 1, 'Adverse','Nonadverse'),
+                          levels = c('Adverse','Nonadverse')))
+  if (n_distinct(d$adverse) < 2 || n_distinct(d$previous_inspections) < 2 ||
+      n_distinct(d$year) < 2 || n_distinct(d$month) < 12) {
+    cat('Insufficient variation or coverage for planned models.\n\n'); next
+  }
+  split <- initial_split(d, prop = .8, strata = truth)
+  train <- training(split); test <- testing(split)
+  if (n_distinct(train$adverse) < 2 || n_distinct(test$adverse) < 2 ||
+      n_distinct(train$month) < 12 || n_distinct(train$year) < 2 ||
+      n_distinct(train$previous_outcome) < 2 || n_distinct(train$previous_inspections) < 2) {
+    cat('Insufficient training or test variation.\n\n'); next
+  }
+  m1 <- glm(adverse ~ previous_inspections, data = train, family = binomial)
+  m2 <- glm(adverse ~ previous_inspections + interval30 + previous_outcome + factor(year) + month,
+            data = train, family = binomial)
+  if (!m1$converged || !m2$converged || anyNA(coef(m2))) {
+    cat('Model convergence or coefficient estimation problem; results withheld.\n\n'); next
+  }
+  t1 <- tidy(m1, exponentiate = TRUE, conf.int = TRUE)
+  t2 <- tidy(m2, exponentiate = TRUE, conf.int = TRUE)
+  print(bind_rows(t1 |> mutate(model = 'Simple'), t2 |> mutate(model = 'Multiple')) |>
+    filter(term != '(Intercept)') |> select(model, term, estimate, conf.low, conf.high, p.value) |>
+    mutate(p.value = format.pval(p.value, digits = 3, eps = .001)) |>
+    kable(digits = 3, caption = 'Odds ratios and 95% confidence intervals'))
+  test <- test |> mutate(p1 = predict(m1, newdata = test, type = 'response'),
+                         p2 = predict(m2, newdata = test, type = 'response'),
+                         prediction = factor(if_else(p2 >= .5, 'Adverse','Nonadverse'), levels = levels(truth)))
+  a1 <- roc_auc(test, truth, p1)$.estimate
+  a2 <- roc_auc(test, truth, p2)$.estimate
+  print(tibble(model = c('Simple','Multiple'), AUC = c(a1,a2)) |> kable(digits = 3, caption = 'Held-out ROC AUC'))
+  print(test |> count(truth, prediction, .drop = FALSE) |> kable(caption = 'Confusion matrix at 0.50'))
+  print(bind_rows(sens(test, truth, prediction), spec(test, truth, prediction)) |>
+    select(.metric, .estimate) |> kable(digits = 3, caption = 'Sensitivity and specificity'))
+  print(bind_rows(roc_curve(test, truth, p1) |> mutate(model = 'Simple'),
+                  roc_curve(test, truth, p2) |> mutate(model = 'Multiple')) |>
+    ggplot(aes(1-specificity, sensitivity, color = model)) + geom_path() +
+    geom_abline(linetype = 'dashed') + coord_equal() + theme_minimal() +
+    labs(title = paste('ROC curves:', site), x = 'False positive rate', y = 'Sensitivity'))
+  r <- t2 |> filter(term == 'previous_inspections')
+  results <- bind_rows(results, r |> mutate(location = site, simple_auc = a1, multiple_auc = a2))
+  cat(sprintf('\n\nThe adjusted odds ratio per additional prior visit is %.3f (95%% CI %.3f to %.3f). The simple and multiple model AUCs are %.3f and %.3f.\n\n', r$estimate, r$conf.low, r$conf.high, a1, a2))
+  if (is.finite(r$conf.low) && is.finite(r$conf.high)) {
+    if (r$conf.high < 1) cat('The adjusted association is negative and the interval excludes one, contrary to the revised directional hypothesis.\n\n')
+    else if (r$conf.low > 1) cat('The adjusted association is positive and the interval excludes one, consistent with the revised directional hypothesis.\n\n')
+    else cat('The interval includes one; the adjusted association is not clearly distinguishable from no association.\n\n')
+  }
+}
+write_rds(results, 'data/inspection_model_results.rds')
+```
+
+# Discussion and conclusion
+
+```{r}
+#| results: asis
+if (nrow(results) > 0) {
+  print(results |> select(location, estimate, conf.low, conf.high, simple_auc, multiple_auc) |>
+    kable(digits = 3, caption = 'Primary adjusted association and model performance'))
+  supported <- results |> filter(conf.low > 1)
+  cat(sprintf('\n\nOf %d jurisdictions with estimated models, %d had an adjusted confidence interval entirely above one. ', nrow(results), nrow(supported)))
+  if (nrow(supported) == nrow(results) && nrow(results) == 3) cat('The estimated associations consistently support the directional hypothesis across the three jurisdictions.\n\n')
+  else cat('The analysis does not establish consistent support across all three jurisdictions.\n\n')
+} else cat('No planned model could be estimated reliably; the research question remains unresolved.\n\n')
+```
+
+A negative association could reflect improvement after repeated visits, but it could also reflect differences in the restaurants that remain under observation. A positive association could reflect targeted follow up of establishments with persistent problems. Neither establishes the effect of increasing inspection frequency. AUC near 0.5 indicates weak ranking performance; sensitivity and specificity at 0.50 describe a particular classification rule, not overall model quality. The outcome definitions are local and must not be used to rank jurisdictions by safety.
+
+# Recommendations and limitations
+
+Restaurant owners should use inspection feedback to correct violations and maintain year round sanitation. Health departments should not change inspection schedules solely on the basis of these observational associations. A stronger future study would distinguish routine and follow up inspections, measure baseline risk, use a longer observation window and validate on future visits or unseen establishments. Repeated observations can make ordinary regression confidence intervals too narrow. The models assume a linear log odds relationship for numeric predictors. Results are aggregate and do not identify individual restaurants, nor is a ranking of restaurant healths per city. 
+
+# References and AI disclosure
+
+- [Chicago Food Inspections](https://data.cityofchicago.org/d/4ijn-s7e5)
+- [San Francisco Health Inspection Scores](https://data.sfgov.org/d/tvy3-wexg)
+- [Los Angeles County Restaurant and Market Inspections](https://data.lacounty.gov/datasets/19b6607ac82c4512b10811870975dbdc)
+
+ChatGPT was used for r code debugging and error message troubleshooting.

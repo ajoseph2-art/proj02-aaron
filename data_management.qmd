@@ -1,0 +1,126 @@
+---
+title: "Inspection history: data management"
+author: Aaron Joseph
+format:
+  pdf:
+    echo: false
+  html:
+    echo: true
+execute:
+  warning: false
+  message: false
+---
+
+# Sources and preparation
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(knitr)
+chi_raw <- read_csv('data/chicago,food_inspections.csv', col_types = cols(.default = col_character()))
+sf_raw <- read_csv('data/sf,Health_Inspection_Scores__2024-Present_.csv', col_types = cols(.default = col_character()))
+la_raw <- read_csv('data/la_Environmental_Health_Restaurant_and_Market_Inspections.csv', col_types = cols(.default = col_character()))
+```
+
+# Restaurant records
+
+Chicago uses inspection IDs and Los Angeles uses serial numbers. San Francisco has no inspection ID in the supplied header, so only exact duplicate rows are removed there, multiple records on a single date may represent separate visits. Restaurant filters use the explicit restaurant labels in each source. Los Angeles markets are excluded. Dates and outcomes are standardized without assuming that grading systems are equivalent.
+
+```{r}
+chi <- chi_raw |>
+  filter(str_to_lower(str_trim(facility_type)) == 'restaurant') |>
+  filter(!is.na(inspection_id), inspection_id != '') |>
+  distinct(inspection_id, .keep_all = TRUE) |>
+  transmute(location = 'Chicago', establishment = license_, date = ymd(substr(inspection_date, 1, 10)),
+            outcome = str_to_lower(str_squish(results)))
+sf <- sf_raw |>
+  filter(str_detect(str_to_upper(permit_type), 'RESTAURANT')) |>
+  distinct() |>
+  transmute(location = 'San Francisco', establishment = permit_number, date = ymd(substr(inspection_date, 1, 10)),
+            outcome = str_to_lower(str_squish(facility_rating_status)))
+la <- la_raw |>
+  filter(str_detect(str_to_upper(`PE DESCRIPTION`), 'RESTAURANT')) |>
+  filter(!is.na(`SERIAL NUMBER`), `SERIAL NUMBER` != '') |>
+  distinct(`SERIAL NUMBER`, .keep_all = TRUE) |>
+  mutate(score = as.numeric(str_trim(SCORE))) |>
+  transmute(location = 'Los Angeles County', establishment = `FACILITY ID`, date = mdy(str_trim(`ACTIVITY DATE`)),
+            score = score,
+            outcome = case_when(
+              is.na(score) | score < 0 | score > 100 ~ 'invalid or missing score',
+              score <= 69 ~ 'fail',
+              TRUE ~ 'pass'
+            ))
+records <- bind_rows(chi, sf, la) |>
+  filter(year(date) %in% 2024:2025)
+records |> count(location, outcome) |>
+  kable(caption = 'Source outcome labels before outcome exclusions')
+```
+
+# Outcome definitions
+
+Chicago and San Francisco are fail or closure versus pass or conditional pass. Unrecognized labels are excluded and listed above for review. Los Angeles has a numerical SCORE of 69 or lower is classified as adverse for this study, valid scores above 69 are nonadverse. Missing or invalid scores are excluded. These are local adverse outcome indicators and are not directly comparable measures of food safety.
+
+```{r}
+pass_labels <- c('pass', 'conditional pass', 'pass with conditions',
+                 'pass w/ conditions')
+adverse_labels <- c('fail', 'closed', 'closure')
+d <- records |>
+  mutate(adverse = case_when(
+    outcome %in% pass_labels ~ 0L,
+    outcome %in% adverse_labels ~ 1L,
+    TRUE ~ NA_integer_
+  ), year = year(date),
+  month = factor(month(date), levels = 1:12, labels = month.name)) |>
+  filter(!is.na(adverse))
+stopifnot(all(d$adverse[d$outcome %in% pass_labels] == 0L))
+stopifnot(all(d$adverse[d$outcome %in% adverse_labels] == 1L))
+stopifnot(all(d$adverse[d$location == 'Los Angeles County'] ==
+              as.integer(d$score[d$location == 'Los Angeles County'] <= 69)))
+tibble(location = c('Chicago','San Francisco','Los Angeles County'),
+       imported = c(nrow(chi_raw), nrow(sf_raw), nrow(la_raw))) |>
+  left_join(records |> count(location, name = 'Restaurant records in period'), by = 'location') |>
+  left_join(d |> count(location, name = 'Retained'), by = 'location') |>
+  kable(caption = 'Cleaning summary')
+d |> count(location, year, outcome) |> kable(caption = 'Retained outcomes')
+d |> count(location, year, month) |>
+  complete(location = c('Chicago','San Francisco','Los Angeles County'), year = 2024:2025, month, fill = list(n = 0)) |>
+  filter(n == 0) |> kable(caption = 'Missing county or city months (empty means none)')
+write_rds(d, 'data/three_locations.rds')
+```
+
+Review the source outcome table and missing months before interpreting the report. Butte and Sacramento are outside the revised scope because their CSV files were not available.
+
+# Construct inspection histories
+
+Only eligible, rated restaurant visits from 2024–2025 are counted. Missing or zero establishment identifiers are excluded. To avoid assigning an arbitrary sequence to multiple records on the same day, collapse them to one establishment day, marked adverse if any eligible record that day was adverse. The first observed visit supplies history but is not a modeled outcome. Counts describe observed history, not lifetime inspections. Earlier unobserved visits cannot be recovered. The history excludes unrated visits and does not distinguish routine inspections from complaint or follow up inspections.
+
+```{r}
+visits <- d |>
+  mutate(establishment = str_trim(establishment)) |>
+  filter(!is.na(establishment), establishment != '',
+         establishment != '0') |>
+  group_by(location, establishment, date) |>
+  summarise(adverse = max(adverse), .groups = 'drop') |>
+  arrange(location, establishment, date) |>
+  group_by(location, establishment) |>
+  mutate(previous_inspections = row_number() - 1L,
+         days_since_inspection = as.numeric(date - lag(date)),
+         previous_outcome = lag(adverse)) |>
+  ungroup() |>
+  mutate(year = year(date),
+         month = factor(month(date), levels = 1:12, labels = month.name))
+history <- visits |> filter(previous_inspections > 0)
+d |> count(location, name = 'Eligible records') |>
+  left_join(visits |> count(location, name = 'Establishment days'), by = 'location') |>
+  left_join(history |> count(location, name = 'Subsequent visits'), by = 'location') |>
+  kable(caption = 'History construction and exclusions')
+visits |> group_by(location) |>
+  summarise(establishments = n_distinct(establishment),
+            visits = n(), .groups = 'drop') |>
+  kable(caption = 'Establishments and observed visits')
+stopifnot(all(history$days_since_inspection > 0))
+write_rds(visits, 'data/inspection_visits.rds')
+write_rds(history, 'data/inspection_history.rds')
+```
+
+
